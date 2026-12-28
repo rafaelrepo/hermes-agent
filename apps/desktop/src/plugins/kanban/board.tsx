@@ -67,22 +67,26 @@ import {
   $collapsedLanes,
   $introDismissed,
   $lanesByProfile,
+  boardEditKey,
   boardKey,
-  boardKeyPrefix,
   boardsKey,
   bulkTasks,
   createTask,
+  decomposeTask,
   deleteTask,
   estimateNew,
-  fetchBoard,
   fetchBoards,
   fetchProfiles,
   patchTask,
   profilesKey,
+  rereadBoards,
+  specifyTask,
   taskKey,
+  undoEdit,
   useKanbanScope
 } from './api'
 import { BoardSwitcher } from './board-switcher'
+import { useBoard, useCardFilter } from './card-filter'
 import { TaskDrawer } from './drawer'
 import { EMPTY_OVERRIDE, ModelOverrideField, overrideCreateFields, type TaskModelOverride } from './model-override'
 import { OrchestrationPanel } from './orchestration'
@@ -102,6 +106,7 @@ import {
   PriorityGlyph,
   RunClock,
   shortId,
+  triageOutcomeMessage,
   useDefaultAssignee,
   useKanban,
   useOrchestration
@@ -552,7 +557,43 @@ function Field({ children, label }: { children: ReactNode; label: string }) {
   )
 }
 
-function NewTaskDialog({
+/** Picks the parent card. The list is every card on the board, and a closed Select still mounts its
+ *  options, so they mount only while the field is in use: focus covers type-ahead on the closed field,
+ *  open covers the list. The chosen card stays mounted to be shown. */
+function ParentField({
+  onChange,
+  parents,
+  value
+}: {
+  onChange: (id: string) => void
+  parents: Array<{ id: string; title: string }>
+  value: string
+}) {
+  const k = useKanban()
+  const [focused, setFocused] = useState(false)
+  const [open, setOpen] = useState(false)
+  const options = focused || open ? parents : parents.filter(option => option.id === value)
+
+  return (
+    <Field label={k.parent}>
+      <Select onOpenChange={setOpen} onValueChange={v => onChange(v === NO_PARENT ? '' : v)} value={value || NO_PARENT}>
+        <SelectTrigger onBlur={() => setFocused(false)} onFocus={() => setFocused(true)}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={NO_PARENT}>{k.noParent}</SelectItem>
+          {options.map(option => (
+            <SelectItem key={option.id} value={option.id}>
+              {option.title || option.id}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
+  )
+}
+
+export function NewTaskDialog({
   onClose,
   parents,
   target
@@ -594,6 +635,8 @@ function NewTaskDialog({
   const [modelOverride, setModelOverride] = useState<TaskModelOverride>(EMPTY_OVERRIDE)
   const [goalMode, setGoalMode] = useState(false)
   const [busy, setBusy] = useState(false)
+  // Which create-and-run triage action is in flight (null = plain create or idle).
+  const [action, setAction] = useState<null | 'decompose' | 'specify'>(null)
   const [error, setError] = useState<null | string>(null)
   const [estimate, setEstimate] = useState<null | TaskEstimate>(null)
 
@@ -628,9 +671,35 @@ function NewTaskDialog({
       setGoalMode(false)
       setError(null)
       setBusy(false)
+      setAction(null)
       setEstimate(null)
     }
   }, [target, boardDefaultKind])
+
+  // The create payload, shared by plain create and create-and-run so both
+  // paths send identical fields. `triage: isTriage` is what lands the card in
+  // the Triage lane — the only lane the specify/decompose actions accept.
+  const createBody = (trimmedTitle: string): Record<string, unknown> => {
+    const skillList = skills
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean)
+
+    return {
+      assignee: assignee === PARKED ? undefined : assignee || resolvedDefault,
+      body: bodyText.trim() || undefined,
+      goal_mode: goalMode,
+      parents: parent ? [parent] : undefined,
+      priority: Number(priority) || 0,
+      skills: skillList.length ? skillList : undefined,
+      title: trimmedTitle,
+      triage: isTriage,
+      workspace_kind: workspaceKind,
+      ...overrideCreateFields(modelOverride),
+      // Empty → backend inherits the board's default project dir.
+      workspace_path: workspaceKind !== 'scratch' && workspacePath.trim() ? workspacePath.trim() : undefined
+    }
+  }
 
   const submit = async () => {
     const trimmed = title.trim()
@@ -643,27 +712,9 @@ function NewTaskDialog({
     setError(null)
 
     try {
-      const skillList = skills
-        .split(',')
-        .map(s => s.trim())
-        .filter(Boolean)
-
       // create() derives status (triage flag → 'triage', else 'ready'); move to
       // the requested column when they differ, so a per-column add lands right.
-      const { task, warning } = await createTask({
-        assignee: assignee === PARKED ? undefined : assignee || resolvedDefault,
-        body: bodyText.trim() || undefined,
-        goal_mode: goalMode,
-        parents: parent ? [parent] : undefined,
-        priority: Number(priority) || 0,
-        skills: skillList.length ? skillList : undefined,
-        title: trimmed,
-        triage: isTriage,
-        workspace_kind: workspaceKind,
-        ...overrideCreateFields(modelOverride),
-        // Empty → backend inherits the board's default project dir.
-        workspace_path: workspaceKind !== 'scratch' && workspacePath.trim() ? workspacePath.trim() : undefined
-      })
+      const { task, warning } = await createTask(createBody(trimmed))
 
       if (task && task.status !== target) {
         await patchTask(task.id, { status: target })
@@ -675,12 +726,66 @@ function NewTaskDialog({
         host.notify({ kind: 'warning', message: warning })
       }
 
-      await qc.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
+      await rereadBoards(scope)
       onClose()
     } catch (err) {
       setError(errText(err))
       setBusy(false)
     }
+  }
+
+  // Create in Triage, then immediately run a triage action on the new card —
+  // the one-step "rough idea → spec / child graph" flow. The action is
+  // fire-and-report: if it fails the task still exists in Triage (the drawer
+  // can retry it), so the dialog closes either way and the toast carries the
+  // verdict. Only offered when the target lane is Triage — the backend
+  // refuses both actions on any other status.
+  const submitAndRun = async (kind: 'decompose' | 'specify') => {
+    const trimmed = title.trim()
+
+    if (!trimmed || !target || busy) {
+      return
+    }
+
+    setBusy(true)
+    setAction(kind)
+    setError(null)
+
+    let created: KanbanTask | null = null
+
+    try {
+      const { task, warning } = await createTask(createBody(trimmed))
+
+      created = task
+
+      if (warning) {
+        host.notify({ kind: 'warning', message: warning })
+      }
+    } catch (err) {
+      // Creation itself failed — nothing to act on; keep the dialog open.
+      setError(errText(err))
+      setBusy(false)
+      setAction(null)
+
+      return
+    }
+
+    if (created) {
+      try {
+        const outcome = kind === 'specify' ? await specifyTask(created.id) : await decomposeTask(created.id)
+        const toast = triageOutcomeMessage(k, kind, outcome)
+
+        host.notify({ kind: toast.kind, message: toast.message })
+      } catch (err) {
+        host.notify({
+          kind: 'warning',
+          message: k.actionFailed(kind === 'specify' ? k.specify : k.decompose, errText(err))
+        })
+      }
+    }
+
+    await qc.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
+    onClose()
   }
 
   return (
@@ -779,23 +884,7 @@ function NewTaskDialog({
             <span className="text-[0.625rem] text-(--ui-text-quaternary)">{k.modelHint}</span>
           </Field>
 
-          {parents.length > 0 && (
-            <Field label={k.parent}>
-              <Select onValueChange={v => setParent(v === NO_PARENT ? '' : v)} value={parent || NO_PARENT}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NO_PARENT}>{k.noParent}</SelectItem>
-                  {parents.map(option => (
-                    <SelectItem key={option.id} value={option.id}>
-                      {option.title || option.id}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-          )}
+          {parents.length > 0 && <ParentField onChange={setParent} parents={parents} value={parent} />}
 
           <label className="flex cursor-pointer items-center gap-2 text-[0.75rem] text-(--ui-text-secondary)">
             <Switch aria-label={k.goalMode} checked={goalMode} onCheckedChange={setGoalMode} size="xs" />
@@ -844,11 +933,48 @@ function NewTaskDialog({
               </Tip>
             )}
           </div>
+          {/* Triage-lane only: create the card and immediately run the
+              specifier / decomposer on it. Hidden for other lanes — the
+              backend refuses both actions outside Triage. */}
+          {isTriage && (
+            <>
+              <Tip label={k.specifyTip}>
+                <Button
+                  disabled={!title.trim() || busy}
+                  onClick={() => void submitAndRun('specify')}
+                  size="sm"
+                  variant="outline"
+                >
+                  <Codicon
+                    name={busy && action === 'specify' ? 'loading' : 'sparkle'}
+                    size="0.75rem"
+                    spinning={busy && action === 'specify'}
+                  />
+                  {busy && action === 'specify' ? k.specifying : k.createAndSpecify}
+                </Button>
+              </Tip>
+              <Tip label={k.decomposeTip}>
+                <Button
+                  disabled={!title.trim() || busy}
+                  onClick={() => void submitAndRun('decompose')}
+                  size="sm"
+                  variant="outline"
+                >
+                  <Codicon
+                    name={busy && action === 'decompose' ? 'loading' : 'beaker'}
+                    size="0.75rem"
+                    spinning={busy && action === 'decompose'}
+                  />
+                  {busy && action === 'decompose' ? k.decomposing : k.createAndDecompose}
+                </Button>
+              </Tip>
+            </>
+          )}
           <Button onClick={onClose} variant="text">
             {k.cancel}
           </Button>
           <Button disabled={!title.trim() || busy} onClick={() => void submit()}>
-            {busy ? k.creating : k.createTask}
+            {busy && !action ? k.creating : k.createTask}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -987,7 +1113,7 @@ function SelectionBar({
   const { data: roster } = useQuery({ queryKey: profilesKey(scope), queryFn: fetchProfiles, staleTime: 60_000 })
 
   const finish = (failed: Array<{ error?: string; id: string }>) => {
-    void qc.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
+    void rereadBoards(scope)
 
     if (failed.length > 0) {
       host.notify({
@@ -1106,18 +1232,12 @@ export function KanbanBoardPage() {
   const slug = useValue($boardSlug)
   const [archived, setArchived] = useState(false)
 
-  // Live updates ride the events socket (bindApi); this interval is only the
-  // slow heartbeat for socketless paths (OAuth remotes, dropped connections).
-  const { data: board, error } = useQuery({
-    queryFn: () => fetchBoard(archived),
-    queryKey: boardKey(scope, slug, archived),
-    refetchInterval: 60_000
-  })
+  const [search, setSearch] = useState('')
+  const { data: board, error } = useBoard(archived, search)
 
   const [openId, setOpenId] = useState<null | string>(null)
   const [addStatus, setAddStatus] = useState<null | string>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [search, setSearch] = useState('')
   const [tenant, setTenant] = useState('')
   const [assignee, setAssignee] = useState('')
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
@@ -1188,69 +1308,55 @@ export function KanbanBoardPage() {
     [board]
   )
 
-  // Client-side filters, mirroring the dashboard (search over title/body/id).
-  const filtered = useMemo(() => {
-    if (!board) {
-      return null
-    }
-
-    const q = search.trim().toLowerCase()
-
-    const keep = (task: KanbanTask) =>
-      (!q || `${task.title} ${task.body ?? ''} ${task.id}`.toLowerCase().includes(q)) &&
-      (!tenant || task.tenant === tenant) &&
-      (!assignee || task.assignee === assignee)
-
-    return { ...board, columns: board.columns.map(col => ({ ...col, tasks: col.tasks.filter(keep) })) }
-  }, [board, search, tenant, assignee])
+  const filtered = useCardFilter(board, { assignee, search, tenant })
 
   const total = filtered?.columns.reduce((sum, col) => sum + col.tasks.length, 0) ?? 0
 
+  // The view an edit belongs to. In its mutation key too, so an edit still being saved when the user switches
+  // away finishes, or rolls back, on the board it was made on.
+  const view = boardKey(scope, slug, archived)
+
   const moveMut = useMutation({
+    mutationKey: boardEditKey(view),
     mutationFn: ({ id, status }: { id: string; status: string }) => patchTask(id, { status }),
     onMutate: async ({ id, status }) => {
-      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived))
+      await qc.cancelQueries({ queryKey: view })
+      const previous = qc.getQueryData<KanbanBoard>(view)
 
       if (previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), moveCard(previous, id, status))
+        qc.setQueryData(view, moveCard(previous, id, status))
       }
 
       return { previous }
     },
     onError: (err, _vars, context) => {
-      if (context?.previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), context.previous)
-      }
-
+      undoEdit(view, context?.previous)
       host.notify({ kind: 'error', message: errText(err) })
     },
     onSettled: (_data, _err, vars) => {
-      void qc.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
+      void rereadBoards(scope, view)
       void qc.invalidateQueries({ queryKey: taskKey(scope, slug, vars.id) })
     }
   })
 
   const deleteMut = useMutation({
+    mutationKey: boardEditKey(view),
     mutationFn: (id: string) => deleteTask(id),
     onMutate: async id => {
-      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived))
+      await qc.cancelQueries({ queryKey: view })
+      const previous = qc.getQueryData<KanbanBoard>(view)
 
       if (previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), removeCard(previous, id))
+        qc.setQueryData(view, removeCard(previous, id))
       }
 
       return { previous }
     },
     onError: (err, _id, context) => {
-      if (context?.previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), context.previous)
-      }
-
+      undoEdit(view, context?.previous)
       host.notify({ kind: 'error', message: errText(err) })
     },
-    onSettled: () => void qc.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
+    onSettled: () => void rereadBoards(scope, view)
   })
 
   const onMove = (id: string, status: string) => {
@@ -1388,7 +1494,7 @@ export function KanbanBoardPage() {
 
       {board && <Intro />}
 
-      {errorMessage && !board ? (
+      {errorMessage && !filtered ? (
         <div className="grid flex-1 place-items-center">
           <ErrorState title={errorMessage} />
         </div>

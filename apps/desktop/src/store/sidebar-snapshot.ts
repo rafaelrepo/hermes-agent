@@ -31,6 +31,7 @@ import { sshTargetKey } from '@/lib/connection-scoped'
 import { readKey, writeKey } from '@/lib/storage'
 import { $sessionListProfileScope, ALL_PROFILES, normalizeProfileKey } from '@/store/profile'
 import { $connection, $sessions, setSessions, setSessionsLoading } from '@/store/session'
+import { launchesOnThisMachine } from '@/store/windows'
 import type { SessionInfo } from '@/types/hermes'
 
 export const SIDEBAR_SNAPSHOT_VERSION = 1
@@ -50,6 +51,19 @@ const PERSIST_DEBOUNCE_MS = 250
  *  the same scope has not landed yet. Drives the sidebar's quiet busy state —
  *  never a skeleton, because rows are already on screen. */
 export const $sidebarSnapshotRefreshing = atom(false)
+
+// Store listeners run during setSessions, before the refresh state changes. Keep
+// provenance on the row through local spreads, but out of JSON and live pages.
+const snapshotSource = Symbol('sidebarSnapshot')
+
+export function isSidebarSnapshotRow(row: SessionInfo): boolean {
+  return snapshotSource in row
+}
+
+/** Tag a display-only cached row so listeners (pin sync, deletion checks) treat it as provisional. */
+export function markSidebarSnapshotRow<T extends SessionInfo>(row: T): T {
+  return { ...row, [snapshotSource]: true }
+}
 
 interface SnapshotScope {
   machine: string
@@ -188,6 +202,7 @@ const SNAPSHOT_ROW_FIELDS = [
   'parent_session_id',
   '_reset_from',
   '_branched_from',
+  '_voice_chat',
   'fork_after_row_id',
   'first_branch_message',
   '_lineage_root_id',
@@ -300,6 +315,7 @@ function parseStoredRow(value: unknown): null | SessionInfo {
     parent_session_id: optionalString(row.parent_session_id),
     _reset_from: optionalString(row._reset_from),
     _branched_from: optionalString(row._branched_from),
+    ...(row._voice_chat === true && { _voice_chat: true }),
     fork_after_row_id: optionalNonNegativeInt(row.fork_after_row_id),
     first_branch_message: typeof row.first_branch_message === 'string' ? row.first_branch_message : undefined,
     _lineage_root_id: optionalString(row._lineage_root_id),
@@ -583,7 +599,7 @@ export function hydrateSidebarSnapshot(scopeKey: string): number {
     lastSavedRowsByScope.set(scopeKey, decoded.rowsJson)
   }
 
-  setSessions(rows)
+  setSessions(rows.map(row => ({ ...row, [snapshotSource]: true })))
   painted = { key: scopeKey, source: 'snapshot' }
   $sidebarSnapshotRefreshing.set(true)
 
@@ -741,6 +757,16 @@ function scheduleSnapshotPersist(): void {
   }, PERSIST_DEBOUNCE_MS)
 }
 
+/** The window opens on this machine, and on the scope the list starts with: another
+ *  profile's launch waits for its descriptor instead of painting this one's rows first. */
+function launchesOnLocalScope(): boolean {
+  const profile = window.hermesDesktop?.localProfile
+
+  return (
+    launchesOnThisMachine() && [ALL_PROFILES, normalizeProfileKey(profile)].includes($sessionListProfileScope.get())
+  )
+}
+
 /** Install cold-boot hydration + scope tracking. Idempotent; called once from
  *  the renderer entry so the first render already has rows. Tests call the
  *  explicit hydrate/ensure functions instead. */
@@ -751,11 +777,12 @@ export function installSidebarSnapshotBoot(): void {
 
   bootInstalled = true
 
-  // Only a resolved descriptor names a machine. Local cold boot publishes one
-  // within the same frame as the first paint; hydrating before that would paint
-  // the local cache into a window that is actually about to restore a remote
-  // gateway.
+  // Only a resolved descriptor names a machine, or the main process, which says at
+  // launch when that machine is this one (a gateway that has to start publishes no
+  // descriptor for seconds). Anything else would paint the local cache into a window
+  // that is actually about to restore a remote gateway.
   observeConnection()
+  connectionObserved ||= launchesOnLocalScope()
 
   if (connectionObserved) {
     const scope = currentSidebarSnapshotScope()

@@ -3,15 +3,17 @@
 This fork doubles as the **local source install** of Hermes Agent on the maintainer's machine
 (`~/.hermes/hermes-agent` is the running install; `origin` = upstream, `fork` = this repo).
 The local delta over upstream is a set of touch/foldable UI fixes, developed and verified on a
-Samsung Galaxy Z Fold 8 (HermesTauri webview over the Desktop-workspace webapp).
+Samsung Galaxy Z Fold 8 Ultra (HermesTauri webview over the Desktop-workspace webapp).
 
 They are proposed upstream in **[NousResearch/hermes-agent#177464](https://github.com/NousResearch/hermes-agent/pull/177464)**.
 Once that PR lands, the delta below is upstream and the fork-local branches/README here can be deleted.
 
 ## Delta over upstream
 
-Active branch: `feat/kanban-specify-decompose-buttons`, rebased onto upstream `main` @ `3948b97af66` (2026-12-27).
-Hashes are as of that rebase and change on every rebase.
+Merged into `main` on 2026-12-28 (merge of `feat/kanban-specify-decompose-buttons`; the delta
+commits below are unchanged). `main` is the fork's integration branch and what the local install
+tracks; `feat/kanban-specify-decompose-buttons` is kept as the head branch of PR #177464.
+Hashes are as of the rebase onto upstream `main` @ `3948b97af66` (2026-12-27) and change on every rebase.
 
 | Commit | Change |
 |---|---|
@@ -22,12 +24,10 @@ Hashes are as of that rebase and change on every rebase.
 Touch-target conventions follow what the codebase already uses elsewhere
 (`@media (hover: none), (pointer: coarse)` hit bands; `touch-none` on the tree-split sash).
 
-Fork-local refs that are now subsumed (safe to delete once the PR merges):
-
-- `fix/model-menu-width-and-touch-effort` — tip equals the first commit above
-- `fix/portal-nav-touch-resize` — original touch-resize patch, superseded by the feature branch
-- `backup/pre-rebase-feat` — pre-rebase backup of the feature branch
-- `main` — stale upstream sync point; its stock README is replaced by this file on the fork landing page
+Fork-local refs, consolidated 2026-12-28: `fix/model-menu-width-and-touch-effort`,
+`fix/portal-nav-touch-resize` (local and fork), and `backup/pre-rebase-feat` were deleted —
+their content lives on in the delta commits above. `main` is no longer a stale sync point:
+it is now the integration branch (this file + the delta).
 
 ## Applying the delta to a local install
 
@@ -41,6 +41,17 @@ Both UI surfaces build from this checkout:
 new upstream (commands below) or by cherry-picking the PR's commits.
 
 ## Syncing with upstream
+
+Integration branch (`main`, what the local install runs) — merge, don't rebase:
+
+```bash
+git checkout main
+git fetch origin main
+git merge origin/main            # resolve conflicts here, once
+git push fork main
+```
+
+PR branch (`feat/kanban-specify-decompose-buttons`, head of #177464) — keep it rebased:
 
 ```bash
 git fetch origin main

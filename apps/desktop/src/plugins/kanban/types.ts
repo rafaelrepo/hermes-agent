@@ -47,6 +47,13 @@ export interface KanbanBoard {
   assignees: string[]
   latest_event_id: number
   now: number
+  /** Set when the gateway answered with drawn fields only (`body` is then a preview). */
+  cards?: 'compact'
+}
+
+/** `GET /stats`: the counts the status bar reads (archived cards excluded). */
+export interface KanbanStats {
+  by_status: Record<string, number>
 }
 
 /** A structured recovery action attached to a diagnostic. */
@@ -203,6 +210,29 @@ export interface TaskEstimate {
   complexity?: 'L' | 'M' | 'S' | null
   rationale?: null | string
   model?: null | string
+}
+
+/** POST /tasks/:id/specify — the triage specifier's verdict. `ok:false` keeps
+ *  the human-readable reason (not an HTTP error), same contract as the estimate.
+ *  On success the task was promoted triage → todo and `new_title` is the
+ *  spec-fleshed title that replaced the rough idea. */
+export interface TaskSpecifyOutcome {
+  ok: boolean
+  task_id: string
+  reason?: null | string
+  new_title?: null | string
+}
+
+/** POST /tasks/:id/decompose — the decomposer's verdict. `fanout` true means
+ *  the graph was applied (`child_ids` are the new tasks); false means the
+ *  single-task path rewrote this one instead (`new_title`). */
+export interface TaskDecomposeOutcome {
+  ok: boolean
+  task_id: string
+  reason?: null | string
+  fanout?: boolean
+  child_ids?: null | string[]
+  new_title?: null | string
 }
 export interface BoardsResponse {
   boards: BoardMeta[]
